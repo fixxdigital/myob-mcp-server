@@ -2,6 +2,9 @@
 
 MCP server for the MYOB AccountRight Live API.
 
+> Need MYOB from a script, cron, or a Docker container instead of an MCP client?
+> See [`myob-cli`](../myob-cli) — a thin CLI that reuses these tools as a library.
+
 ## Prerequisites
 
 - Python 3.12+

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 import webbrowser
 from typing import Any
@@ -39,7 +38,9 @@ def register(mcp: FastMCP) -> None:
     )
     async def oauth_refresh(ctx: Context) -> dict[str, Any]:
         app = ctx.request_context.lifespan_context
-        tokens = await app.auth.refresh_access_token()
+        # force=True: this is the keepalive. A silent no-op on a still-fresh
+        # token wouldn't reset the rolling 7-day refresh-token window.
+        await app.auth.refresh_access_token(force=True)
         return {"status": "refreshed", "message": "Token refreshed successfully."}
 
     @mcp.tool(

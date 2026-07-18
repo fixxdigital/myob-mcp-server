@@ -119,7 +119,10 @@ class MyobApiClient:
 
             if resp.status_code == 401 and attempt < max_retries:
                 logger.info("Got 401, refreshing token and retrying")
-                await self.auth.refresh_access_token()
+                # force=True: a revoked token can still have a future expires_at,
+                # so the freshness early-return must be bypassed or we loop
+                # 4x401 -> "Max retries exceeded".
+                await self.auth.refresh_access_token(force=True)
                 continue
 
             if resp.status_code == 429 and attempt < max_retries:
