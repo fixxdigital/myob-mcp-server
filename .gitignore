@@ -9,6 +9,7 @@ build/
 
 .env
 config/oauth_tokens.json
+config/oauth_tokens.json.lock
 config/config.json
 
 .venv/

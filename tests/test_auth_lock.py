@@ -48,6 +48,10 @@ class _FakeClient:
         return False
 
     async def post(self, url, data=None, timeout=None) -> _FakeResp:
+        # Yield once mid-refresh so a concurrent same-process refresh gets a
+        # chance to interleave — this is what exposed the event-loop-freeze
+        # deadlock and now proves the coalescing fix (case d).
+        await asyncio.sleep(0)
         type(self).calls += 1
         n = type(self).calls
         return _FakeResp(
@@ -138,11 +142,45 @@ async def _case_c_adoption_skips_network() -> None:
         assert t["refresh_token"] == "refresh-peer", t
 
 
+async def _case_d_concurrent_same_instance_coalesces() -> None:
+    """Two concurrent refreshes on ONE instance coalesce to a single network
+    call and never dead-lock.
+
+    This is the regression guard for the event-loop-freeze bug: with the old
+    blocking ``fcntl.flock(LOCK_EX)`` run on the loop, coroutine A took the lock
+    and parked at ``await post`` while coroutine B's blocking flock froze the
+    loop — A could never resume, and this gather hung forever. The in-process
+    ``_refresh_lock`` + non-blocking ``_flock`` make B queue and then adopt A's
+    fresh token instead.
+    """
+    _FakeClient.calls = 0
+    with tempfile.TemporaryDirectory() as d:
+        path = pathlib.Path(d) / "oauth_tokens.json"
+        stale = time.time() - 1  # expired -> both coroutines want to refresh
+        _seed_disk(path, "refresh-0", stale)
+        a = _auth(path, "refresh-0", stale)
+
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                a.refresh_access_token(),
+                a.refresh_access_token(),
+            ),
+            timeout=5.0,  # a hang here = the deadlock has regressed
+        )
+
+        assert _FakeClient.calls == 1, f"expected 1 refresh, got {_FakeClient.calls}"
+        assert (
+            results[0]["refresh_token"] == results[1]["refresh_token"] == "refresh-1"
+        ), results
+        assert json.loads(path.read_text())["refresh_token"] == "refresh-1"
+
+
 async def _main() -> None:
     for case in (
         _case_a_one_refresh_loser_adopts,
         _case_b_force_refreshes_fresh,
         _case_c_adoption_skips_network,
+        _case_d_concurrent_same_instance_coalesces,
     ):
         await case()
         print(f"ok  {case.__name__}")

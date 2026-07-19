@@ -7,7 +7,7 @@ import logging
 import os
 import secrets
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -31,32 +31,55 @@ class MyobAuth:
         self._config = config
         self._tokens: dict[str, Any] | None = self._load_tokens()
         self._oauth_state: str | None = None
+        # Serialises refresh WITHIN this process so two concurrent tool calls on
+        # an expired token coalesce onto one refresh instead of both entering the
+        # cross-process flock and dead-locking the event loop (see _flock).
+        self._refresh_lock = asyncio.Lock()
 
     @property
     def _token_file(self) -> Path:
         return Path(self._config.token_path)
 
-    @contextmanager
-    def _lock(self):
+    @asynccontextmanager
+    async def _flock(self, timeout: float = 30.0, poll: float = 0.1):
         """Cross-process exclusive lock guarding the rotating refresh token.
 
         Uses a separate ``<token_path>.lock`` file (never the token file, which
         gets truncated on write). flock is advisory + Linux-only, which is fine
         for the Debian host + Linux container on a same-kernel bind mount.
+
+        Acquired **non-blocking** (``LOCK_NB``) and polled with ``await
+        asyncio.sleep`` so a peer holding the lock never freezes this process's
+        event loop. The old blocking ``fcntl.flock(LOCK_EX)`` ran on the loop:
+        under two concurrent refreshes, coroutine A took the lock and parked at
+        ``await httpx.post``, coroutine B's blocking flock then froze the loop,
+        A could never resume to release, and the whole process (and every peer
+        waiting on the same inode) dead-locked forever. The ``timeout`` also
+        turns a genuinely stuck peer into a clean error instead of a hang.
         """
-        # ponytail: flock blocks the event loop (~1-2s worst case); fine for a
-        # single-client stdio server + single-task CLI. asyncio.to_thread if it
-        # ever matters.
         path = self._token_file
         path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = path.with_name(path.name + ".lock")
         f = open(lock_path, "a")
         try:
-            fcntl.flock(f, fcntl.LOCK_EX)
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.time() >= deadline:
+                        raise AuthError(
+                            f"Timed out after {timeout}s acquiring the OAuth "
+                            "token lock; another process may be stuck."
+                        )
+                    await asyncio.sleep(poll)
             yield
         finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
-            f.close()
+            try:
+                fcntl.flock(f, fcntl.LOCK_UN)
+            finally:
+                f.close()
 
     def _load_tokens(self, quiet: bool = False) -> dict[str, Any] | None:
         path = self._token_file
@@ -73,7 +96,7 @@ class MyobAuth:
             return None
 
     def _save_tokens(self, tokens: dict[str, Any]) -> None:
-        # Atomic write: the caller MUST hold self._lock() (a second flock on the
+        # Atomic write: the caller MUST hold self._flock() (a second flock on the
         # same fd in this process would self-block). tmp is opened 0o600 so the
         # refresh token never lands in a umask-readable file; fsync + os.replace
         # keep the unlocked startup _load_tokens() from ever seeing a half write.
@@ -134,7 +157,7 @@ class MyobAuth:
             tokens["business_id"] = business_id
             logger.info("Captured company file ID (businessId): %s", business_id)
         self._tokens = tokens
-        with self._lock():
+        async with self._flock():
             self._save_tokens(tokens)
         logger.info("OAuth authorization completed successfully")
         return tokens
@@ -147,64 +170,79 @@ class MyobAuth:
         keepalive both hit the network — a keepalive that no-ops on a fresh
         token never resets the rolling 7-day refresh-token window.
         """
-        with self._lock():
-            # Re-read disk under the lock: another process may have rotated the
-            # refresh token, killing ours in memory.
-            intended = (self._tokens or {}).get("refresh_token")
-            disk = self._load_tokens(quiet=True)
-            adopted = False
-            if (
-                disk
-                and disk.get("refresh_token")
-                and disk.get("refresh_token") != intended
-            ):
-                self._tokens = disk
-                adopted = True
-                logger.info("Adopted refreshed OAuth tokens from disk")
+        async with self._refresh_lock:
+            # In-process fast path: while we queued on _refresh_lock a peer
+            # coroutine in THIS process may have just refreshed. Adopt its fresh
+            # token rather than take the cross-process lock or hit the network
+            # again. force=True (keepalive / reactive 401) always proceeds so the
+            # rolling refresh-token window still advances.
+            if not force:
+                current = self._tokens or {}
+                if current.get("refresh_token") and (
+                    current.get("expires_at", 0) > time.time() + 60
+                ):
+                    return self._tokens
 
-            if not self._tokens or not self._tokens.get("refresh_token"):
-                raise AuthError(
-                    "No refresh token available. Run oauth_authorize first."
-                )
+            async with self._flock():
+                # Re-read disk under the lock: another process may have rotated
+                # the refresh token, killing ours in memory.
+                intended = (self._tokens or {}).get("refresh_token")
+                disk = self._load_tokens(quiet=True)
+                adopted = False
+                if (
+                    disk
+                    and disk.get("refresh_token")
+                    and disk.get("refresh_token") != intended
+                ):
+                    self._tokens = disk
+                    adopted = True
+                    logger.info("Adopted refreshed OAuth tokens from disk")
 
-            # Adopted or proactively-fresh tokens skip the network call. A forced
-            # call still returns early when adoption happened — the peer's fresh
-            # token satisfies the 401 that was raised by our pre-rotation access
-            # token.
-            fresh = self._tokens.get("expires_at", 0) > time.time() + 60
-            if fresh and (not force or adopted):
-                return self._tokens
+                if not self._tokens or not self._tokens.get("refresh_token"):
+                    raise AuthError(
+                        "No refresh token available. Run oauth_authorize first."
+                    )
 
-            payload = {
-                "client_id": self._config.client_id,
-                "client_secret": self._config.client_secret,
-                "grant_type": "refresh_token",
-                "refresh_token": self._tokens["refresh_token"],
-            }
-            async with httpx.AsyncClient() as client:
-                resp = await client.post(TOKEN_URL, data=payload, timeout=30.0)
+                # Adopted or proactively-fresh tokens skip the network call. A
+                # forced call still returns early when adoption happened — the
+                # peer's fresh token satisfies the 401 that was raised by our
+                # pre-rotation access token.
+                fresh = self._tokens.get("expires_at", 0) > time.time() + 60
+                if fresh and (not force or adopted):
+                    return self._tokens
 
-            if resp.status_code != 200:
-                raise AuthError(
-                    f"Token refresh failed ({resp.status_code}): {resp.text}"
-                )
+                payload = {
+                    "client_id": self._config.client_id,
+                    "client_secret": self._config.client_secret,
+                    "grant_type": "refresh_token",
+                    "refresh_token": self._tokens["refresh_token"],
+                }
+                async with httpx.AsyncClient() as client:
+                    resp = await client.post(
+                        TOKEN_URL, data=payload, timeout=30.0
+                    )
 
-            data = resp.json()
-            tokens = {
-                "access_token": data["access_token"],
-                "refresh_token": data.get(
-                    "refresh_token", self._tokens["refresh_token"]
-                ),
-                "expires_at": time.time() + int(data.get("expires_in", 1200)),
-                "scope": data.get("scope", ""),
-            }
-            # Preserve businessId across refreshes
-            if self._tokens.get("business_id"):
-                tokens["business_id"] = self._tokens["business_id"]
-            self._tokens = tokens
-            self._save_tokens(tokens)
-            logger.info("OAuth token refreshed successfully")
-            return tokens
+                if resp.status_code != 200:
+                    raise AuthError(
+                        f"Token refresh failed ({resp.status_code}): {resp.text}"
+                    )
+
+                data = resp.json()
+                tokens = {
+                    "access_token": data["access_token"],
+                    "refresh_token": data.get(
+                        "refresh_token", self._tokens["refresh_token"]
+                    ),
+                    "expires_at": time.time() + int(data.get("expires_in", 1200)),
+                    "scope": data.get("scope", ""),
+                }
+                # Preserve businessId across refreshes
+                if self._tokens.get("business_id"):
+                    tokens["business_id"] = self._tokens["business_id"]
+                self._tokens = tokens
+                self._save_tokens(tokens)
+                logger.info("OAuth token refreshed successfully")
+                return tokens
 
     async def get_valid_token(self) -> str:
         if not self._tokens:
