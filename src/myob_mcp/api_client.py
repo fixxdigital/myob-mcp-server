@@ -157,7 +157,8 @@ class MyobApiClient:
                 )
 
             # 200-299 success
-            if resp.status_code == 204:
+            # MYOB answers a successful DELETE with 200 and an empty body, not 204
+            if resp.status_code == 204 or not resp.content.strip():
                 result = None
             else:
                 result = resp.json()
